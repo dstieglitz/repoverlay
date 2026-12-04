@@ -1315,6 +1315,71 @@ class TestAddCommand:
         assert "secrets/db.yaml" in status_result.stdout
 
 
+class TestOverlayIgnoredFiles:
+    """Files the overlay repo's git ignores are never linked or reported as conflicts."""
+
+    def _setup(self, tmp_main_repo, tmp_overlay_repo):
+        config = {"version": 1, "overlay": {"repo": str(tmp_overlay_repo)}}
+        (tmp_main_repo / ".repoverlay.yaml").write_text(yaml.dump(config))
+        subprocess.run([sys.executable, "-m", "repoverlay", "clone"], cwd=tmp_main_repo, capture_output=True)
+        repo_dir = tmp_main_repo / ".repoverlay" / "repo"
+        (repo_dir / ".git" / "info" / "exclude").write_text(".terragrunt-cache/\n")
+        # Stray copy left in the overlay working tree, e.g. by an old `add`
+        stray = repo_dir / "infra" / ".terragrunt-cache" / "x" / "main.tf"
+        stray.parent.mkdir(parents=True)
+        stray.write_text("# cached")
+        return repo_dir
+
+    def _run(self, cwd, *args):
+        return subprocess.run(
+            [sys.executable, "-m", "repoverlay", *args], cwd=cwd, capture_output=True, text=True
+        )
+
+    def test_sync_does_not_link_ignored_overlay_files(self, tmp_main_repo, tmp_overlay_repo):
+        self._setup(tmp_main_repo, tmp_overlay_repo)
+        result = self._run(tmp_main_repo, "sync")
+        assert result.returncode in (0, 2), result.stderr
+        assert not (tmp_main_repo / "infra" / ".terragrunt-cache").exists()
+        assert (tmp_main_repo / "secrets" / "db.yaml").is_symlink()
+
+    def test_ignored_overlay_file_is_not_a_conflict(self, tmp_main_repo, tmp_overlay_repo):
+        self._setup(tmp_main_repo, tmp_overlay_repo)
+        local = tmp_main_repo / "infra" / ".terragrunt-cache" / "x" / "main.tf"
+        local.parent.mkdir(parents=True)
+        local.write_text("# cached")
+        self._run(tmp_main_repo, "sync")
+        state = json.loads((tmp_main_repo / ".repoverlay" / "state.json").read_text())
+        assert state["conflicts"] == []
+        assert not local.is_symlink()
+
+    def test_commit_does_not_replace_main_files_matching_ignored_overlay_files(
+        self, tmp_main_repo, tmp_overlay_repo
+    ):
+        repo_dir = self._setup(tmp_main_repo, tmp_overlay_repo)
+        for k, v in (("user.email", "t@t.com"), ("user.name", "T")):
+            subprocess.run(["git", "config", k, v], cwd=repo_dir, check=True)
+        local = tmp_main_repo / "infra" / ".terragrunt-cache" / "x" / "main.tf"
+        local.parent.mkdir(parents=True)
+        local.write_text("# cached")  # identical to the stray overlay copy
+        (repo_dir / ".env.production").write_text("API_KEY=yyy")
+
+        result = self._run(tmp_main_repo, "commit", "-a", "-m", "update")
+        assert result.returncode == 0, result.stderr
+        assert not local.is_symlink()
+        assert "terragrunt-cache" not in result.stdout
+
+    def test_sync_drops_stale_conflicts(self, tmp_main_repo, tmp_overlay_repo):
+        self._setup(tmp_main_repo, tmp_overlay_repo)
+        self._run(tmp_main_repo, "sync")
+        state_path = tmp_main_repo / ".repoverlay" / "state.json"
+        state = json.loads(state_path.read_text())
+        state["conflicts"] = ["infra/.terragrunt-cache/x/main.tf", "gone.txt"]
+        state_path.write_text(json.dumps(state))
+
+        self._run(tmp_main_repo, "sync")
+        assert json.loads(state_path.read_text())["conflicts"] == []
+
+
 class TestRmCommand:
     """Tests for rm command."""
 

@@ -80,6 +80,24 @@ def _is_local_path(repo: str) -> bool:
     return True
 
 
+def _git_visible_files(repo_dir: Path) -> set[str] | None:
+    """Files in repo_dir that git tracks or would track (not ignored).
+
+    Returns None if repo_dir isn't a git work tree, meaning "don't filter".
+    """
+    if not (repo_dir / ".git").exists():
+        return None
+    result = subprocess.run(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+        cwd=repo_dir,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        return None
+    return {p for p in result.stdout.split("\0") if p}
+
+
 def _generate_mappings_from_repo(
     repo_dir: Path,
     encrypted_files: dict[str, dict[str, str]] | None = None,
@@ -101,6 +119,7 @@ def _generate_mappings_from_repo(
     mappings = []
     encrypted_files = encrypted_files or {}
     exclude_paths = exclude_paths or set()
+    visible = _git_visible_files(repo_dir)
 
     for path in repo_dir.rglob("*"):
         # Skip directories (we only link files, not dirs directly)
@@ -111,6 +130,11 @@ def _generate_mappings_from_repo(
         if rel_path.parts[0] in (".git", ".config"):
             continue
         path_str = str(rel_path)
+
+        # Files the overlay's git ignores (e.g. a stray .terragrunt-cache) and
+        # files inside nested repos aren't overlay content.
+        if visible is not None and rel_path.as_posix() not in visible:
+            continue
 
         # For encrypted files, don't create mappings - they're handled separately
         # as symlinks to decoded files
@@ -719,7 +743,15 @@ def sync_overlay(
 
     # Merge skipped (new conflicts) and ignored conflicts with any existing
     # conflicts, removing files that are now symlinked.
-    old_conflicts = set(state.get("conflicts", []))
+    # Old conflicts only carry over while they're still mapped and a real file
+    # is still in the way; otherwise they'd be reported forever.
+    current_dsts = {m["dst"] for m in all_mappings_before_filter} | {
+        md["symlink_dst"] for md in encrypted_files.values() if md.get("symlink_dst")
+    }
+    old_conflicts = {
+        c for c in state.get("conflicts", [])
+        if c in current_dsts and (root_dir / c).exists() and not (root_dir / c).is_symlink()
+    }
     all_conflicts = sorted((old_conflicts | set(skipped) | set(ignored_conflicts)) - set(all_symlinks))
 
     write_state(root_dir, {
