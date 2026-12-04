@@ -148,6 +148,16 @@ def main() -> int:
         help="Encrypt files with SOPS before adding (creates .enc files)",
     )
 
+    rm_parser = subparsers.add_parser("rm", help="Remove files from overlay repo (git rm)")
+    rm_parser.add_argument("files", nargs="+", help="Files to remove")
+    rm_parser.add_argument("-r", dest="recursive", action="store_true", help="Remove directories recursively")
+    rm_parser.add_argument(
+        "--cached", action="store_true", help="Only remove from the index; keep files in the overlay working tree"
+    )
+    rm_parser.add_argument(
+        "--force", "-f", action="store_true", help="Remove even if files have staged or uncommitted changes"
+    )
+
     import_parser = subparsers.add_parser("import", help="Import files from main repo into overlay")
     import_parser.add_argument("files", nargs="+", help="Files to import")
     import_parser.add_argument(
@@ -298,6 +308,7 @@ def main() -> int:
         "push": lambda: cmd_push(output),
         "commit": lambda: cmd_commit(args, output),
         "add": lambda: cmd_add(args, output),
+        "rm": lambda: cmd_rm(args, output),
         "import": lambda: cmd_import(args, output),
         "restore": lambda: cmd_restore(args, output),
         "reset": lambda: cmd_reset(args, output),
@@ -1045,6 +1056,87 @@ def cmd_commit(args, output: Output) -> int:
     return 0
 
 
+def _is_within(path: Path, base: Path) -> bool:
+    try:
+        path.relative_to(base)
+        return True
+    except ValueError:
+        return False
+
+
+def _git_ignored(root_dir: Path, rel_paths: list[str]) -> set[str]:
+    """Return the subset of rel_paths (relative to root_dir) that the main repo's git ignores."""
+    if not rel_paths or not (root_dir / ".git").exists():
+        return set()
+    result = subprocess.run(
+        ["git", "check-ignore", "-z", "--stdin"],
+        cwd=root_dir,
+        input="\0".join(rel_paths) + "\0",
+        capture_output=True,
+        text=True,
+    )
+    # Exit code 1 means nothing is ignored; anything above that is an error,
+    # in which case don't filter rather than guess.
+    if result.returncode not in (0, 1):
+        return set()
+    return {p for p in result.stdout.split("\0") if p}
+
+
+def _expand_add_directory(
+    directory: Path, root_dir: Path, repo_dir: Path, decoded_dir: Path
+) -> tuple[list[Path], int]:
+    """List the files under directory that ``add`` should copy into the overlay.
+
+    Skips nested .git directories, files the main repo's git ignores (e.g.
+    .terragrunt-cache/), and files matching .repoverlayignore. Files that
+    resolve into the overlay repo or decoded dir are always kept: they are
+    repoverlay's own symlinks, which the main repo's exclude file lists, so git
+    would otherwise report them as ignored.
+
+    Returns:
+        (files to add, number of files skipped)
+    """
+    from .ignore import load_ignore_patterns, should_ignore
+
+    ignore_patterns = load_ignore_patterns(root_dir)
+    root_dir, repo_dir, decoded_dir = root_dir.resolve(), repo_dir.resolve(), decoded_dir.resolve()
+    kept: list[Path] = []
+    to_check: dict[str, Path] = {}  # root-relative path -> file
+    skipped = 0
+
+    # os.walk doesn't descend into symlinked directories, matching the
+    # Path.rglob behavior this replaced.
+    for dirpath, dirnames, filenames in os.walk(directory):
+        # Nested repos (e.g. module checkouts in .terragrunt-cache) and
+        # submodule gitfiles are never overlay content.
+        if ".git" in dirnames:
+            dirnames.remove(".git")
+        for name in filenames:
+            child = Path(dirpath) / name
+            if name == ".git" or not child.is_file():
+                continue
+            resolved = child.resolve()
+            if _is_within(resolved, repo_dir) or _is_within(resolved, decoded_dir):
+                kept.append(child)
+                continue
+            try:
+                rel = child.relative_to(root_dir)
+            except ValueError:
+                kept.append(child)
+                continue
+            rel_str = rel.as_posix()
+            ancestors = ["/".join(rel.parts[:i]) for i in range(1, len(rel.parts) + 1)]
+            if ignore_patterns and any(should_ignore(a, ignore_patterns) for a in ancestors):
+                skipped += 1
+                continue
+            to_check[rel_str] = child
+
+    ignored = _git_ignored(root_dir, list(to_check))
+    skipped += len(ignored)
+    kept.extend(child for rel, child in to_check.items() if rel not in ignored)
+    return sorted(kept), skipped
+
+
 def cmd_add(args, output: Output) -> int:
     """Execute git add in overlay repo.
 
@@ -1080,18 +1172,28 @@ def cmd_add(args, output: Output) -> int:
     # encrypt_patterns can be matched relative to the source directory, not just root_dir.
     expanded_files = []
     source_dir_map: dict[str, Path | None] = {}
+    skipped_total = 0
     for file_path in args.files:
         path = Path(file_path)
         abs_path = path.resolve() if path.is_absolute() else (Path.cwd() / file_path).resolve()
         if abs_path.is_dir():
-            for child in abs_path.rglob("*"):
-                if child.is_file():
-                    child_str = str(child)
-                    expanded_files.append(child_str)
-                    source_dir_map[child_str] = abs_path
+            children, skipped = _expand_add_directory(abs_path, root_dir, repo_dir, decoded_dir)
+            skipped_total += skipped
+            for child in children:
+                child_str = str(child)
+                expanded_files.append(child_str)
+                source_dir_map[child_str] = abs_path
         else:
             expanded_files.append(file_path)
             source_dir_map[file_path] = None
+
+    if skipped_total:
+        output.info(
+            f"Skipped {skipped_total} file(s) ignored by git or .repoverlayignore."
+        )
+    if not expanded_files:
+        output.warning("Nothing to add.")
+        return 0
 
     for file_path in expanded_files:
         path = Path(file_path)
@@ -1608,6 +1710,68 @@ def cmd_import(args, output: Output) -> int:
     return 0
 
 
+def _to_repo_paths(files: list[str], repo_dir: Path, root_dir: Path) -> list[str]:
+    """Translate user-supplied paths into paths relative to the overlay repo.
+
+    Accepts repo-relative paths, paths in the main repo (including symlinks
+    into the overlay), and absolute paths. Falls back to a ``.enc`` sibling
+    when only the encrypted form exists in the overlay repo.
+    """
+    repo_paths = []
+    for file_path in files:
+        path = Path(file_path)
+
+        # For relative paths, first check if they exist directly in repo
+        if not path.is_absolute():
+            if (repo_dir / file_path).exists():
+                repo_paths.append(file_path)
+                continue
+            if (repo_dir / (file_path + ".enc")).exists():
+                repo_paths.append(file_path + ".enc")
+                continue
+
+        # Handle absolute paths or paths not found in repo
+        abs_path = path.resolve() if path.is_absolute() else (Path.cwd() / file_path).resolve()
+
+        try:
+            rel_path = abs_path.relative_to(repo_dir)
+        except ValueError:
+            # File is outside repo_dir, try relative to root_dir
+            try:
+                rel_path = abs_path.relative_to(root_dir)
+            except ValueError:
+                rel_path = Path(abs_path.name)
+
+        if not (repo_dir / rel_path).exists() and (repo_dir / (str(rel_path) + ".enc")).exists():
+            repo_paths.append(str(rel_path) + ".enc")
+        else:
+            # Missing files are passed through; git reports anything invalid
+            repo_paths.append(str(rel_path))
+    return repo_paths
+
+
+def cmd_rm(args, output: Output) -> int:
+    """Remove files from the overlay repo (git rm).
+
+    Only the overlay repo is touched; run ``repoverlay sync`` after committing
+    to drop main-repo symlinks that pointed at removed files.
+    """
+    result = _get_repo_dir_or_error(output)
+    if result is None:
+        return 1
+    repo_dir, root_dir = result
+
+    files = _to_repo_paths(args.files, repo_dir, root_dir)
+    try:
+        git.rm(repo_dir, files, cached=args.cached, recursive=args.recursive, force=args.force)
+    except git.GitError as e:
+        output.error(str(e))
+        return 1
+    action = "Untracked" if args.cached else "Removed"
+    output.success(f"{action} {len(files)} path(s) in overlay repo.")
+    return 0
+
+
 def cmd_restore(args, output: Output) -> int:
     """Execute git restore in overlay repo."""
     result = _get_repo_dir_or_error(output)
@@ -1617,46 +1781,7 @@ def cmd_restore(args, output: Output) -> int:
 
     from pathlib import Path
 
-    files_to_restore = []
-
-    for file_path in args.files:
-        path = Path(file_path)
-
-        # For relative paths, first check if they exist directly in repo
-        if not path.is_absolute():
-            repo_path = repo_dir / file_path
-            repo_path_enc = repo_dir / (file_path + ".enc")
-
-            if repo_path.exists():
-                files_to_restore.append(file_path)
-                continue
-            elif repo_path_enc.exists():
-                files_to_restore.append(file_path + ".enc")
-                continue
-
-        # Handle absolute paths or paths not found in repo
-        abs_path = path.resolve() if path.is_absolute() else (Path.cwd() / file_path).resolve()
-
-        # Try to get path relative to repo_dir
-        try:
-            rel_path = abs_path.relative_to(repo_dir)
-        except ValueError:
-            # File is outside repo_dir, try relative to root_dir
-            try:
-                rel_path = abs_path.relative_to(root_dir)
-            except ValueError:
-                # Use basename as fallback
-                rel_path = Path(abs_path.name)
-
-        # Check if file exists in repo, if not try with .enc suffix
-        repo_file = repo_dir / rel_path
-        if repo_file.exists():
-            files_to_restore.append(str(rel_path))
-        elif (repo_dir / (str(rel_path) + ".enc")).exists():
-            files_to_restore.append(str(rel_path) + ".enc")
-        else:
-            # File doesn't exist, try it anyway (git will error if invalid)
-            files_to_restore.append(str(rel_path))
+    files_to_restore = _to_repo_paths(args.files, repo_dir, root_dir)
 
     try:
         git.restore(repo_dir, files_to_restore, staged=args.staged)
@@ -1702,46 +1827,7 @@ def cmd_reset(args, output: Output) -> int:
             output.error(str(e))
             return 1
 
-    # Convert file paths to repo-relative paths
-    files_to_reset = []
-    for file_path in raw_files:
-        path = Path(file_path)
-
-        # For relative paths, first check if they exist directly in repo
-        if not path.is_absolute():
-            repo_path = repo_dir / file_path
-            repo_path_enc = repo_dir / (file_path + ".enc")
-
-            if repo_path.exists():
-                files_to_reset.append(file_path)
-                continue
-            elif repo_path_enc.exists():
-                files_to_reset.append(file_path + ".enc")
-                continue
-
-        # Handle absolute paths or paths not found in repo
-        abs_path = path.resolve() if path.is_absolute() else (Path.cwd() / file_path).resolve()
-
-        # Try to get path relative to repo_dir
-        try:
-            rel_path = abs_path.relative_to(repo_dir)
-        except ValueError:
-            # File is outside repo_dir, try relative to root_dir
-            try:
-                rel_path = abs_path.relative_to(root_dir)
-            except ValueError:
-                # Use basename as fallback
-                rel_path = Path(abs_path.name)
-
-        # Check if file exists in repo, if not try with .enc suffix
-        repo_file = repo_dir / rel_path
-        if repo_file.exists():
-            files_to_reset.append(str(rel_path))
-        elif (repo_dir / (str(rel_path) + ".enc")).exists():
-            files_to_reset.append(str(rel_path) + ".enc")
-        else:
-            # File doesn't exist, try it anyway (git will error if invalid)
-            files_to_reset.append(str(rel_path))
+    files_to_reset = _to_repo_paths(raw_files, repo_dir, root_dir)
 
     try:
         git.reset(repo_dir, files_to_reset, rev=rev)

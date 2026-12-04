@@ -387,20 +387,34 @@ def branch(repo_dir: Path, args: list[str] | None = None) -> subprocess.Complete
     return run_git(repo_dir, cmd, capture=False)
 
 
-def rm(repo_dir: Path, files: list[str], *, cached: bool = False) -> None:
+def rm(
+    repo_dir: Path,
+    files: list[str],
+    *,
+    cached: bool = False,
+    recursive: bool = False,
+    force: bool = False,
+) -> None:
     """Remove files from the repository.
 
     Args:
         repo_dir: Path to the repository.
         files: Files to remove
         cached: If True, only remove from the index (keep working copy)
+        recursive: If True, allow removing directories recursively
+        force: If True, remove even if staged content differs from HEAD
 
     Raises:
         GitError: If rm fails.
     """
-    cmd = ["rm"]
+    cmd = ["rm", "--quiet"]
     if cached:
         cmd.append("--cached")
+    if recursive:
+        cmd.append("-r")
+    if force:
+        cmd.append("--force")
+    cmd.append("--")
     cmd.extend(files)
     run_git(repo_dir, cmd, capture=True)
 

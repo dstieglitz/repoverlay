@@ -14,6 +14,7 @@ repoverlay provides passthrough commands for common git operations that run in t
 | `repoverlay log [args]` | Show overlay commit log |
 | `repoverlay branch [args]` | List branches (no args), or create/delete/rename branches; args go to `git branch` as-is |
 | `repoverlay add [-e] <files>` | Stage files in overlay (`-e`/`--encrypt` to encrypt with SOPS) |
+| `repoverlay rm [-r] [--cached] [-f] <files>` | Remove files from overlay (`--cached` keeps the working copy); run `sync` after committing to drop symlinks to removed files |
 | `repoverlay restore [-S] <files>` | Restore files in overlay (`-S`/`--staged` to unstage) |
 | `repoverlay reset [files]` | Unstage files from overlay (defaults to all staged) |
 | `repoverlay commit [-a] -m "msg"` | Commit overlay changes (`-a` stages modified files) |
@@ -48,6 +49,10 @@ repoverlay add terraform/terraform.tfvars
 # Encrypt and stage a secrets file
 repoverlay add --encrypt secrets/database.yaml
 ```
+
+When you add a directory, repoverlay skips files your main repo's git ignores (such as `.terragrunt-cache/` or `.terraform/`), files matching `.repoverlayignore`, and any nested `.git` directories. Files you name explicitly are always added.
+
+To undo an add, unstage with `repoverlay reset <path>` or remove the copy from the overlay with `repoverlay rm -r -f <path>`.
 
 ## Committing Changes
 

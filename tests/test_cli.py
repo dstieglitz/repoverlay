@@ -1099,6 +1099,68 @@ class TestAddCommand:
         assert "helm/cluster/environments/staging.yaml" in status_result.stdout
         assert "helm/cluster/environments/nested/values.yaml" in status_result.stdout
 
+    def test_add_directory_skips_ignored_and_nested_git(self, tmp_main_repo, sample_config):
+        """Directory add skips git-ignored files, .repoverlayignore matches, and nested .git dirs."""
+        (tmp_main_repo / ".repoverlay.yaml").write_text(yaml.dump(sample_config))
+        subprocess.run(
+            [sys.executable, "-m", "repoverlay", "clone"],
+            cwd=tmp_main_repo,
+            capture_output=True,
+        )
+        (tmp_main_repo / ".gitignore").write_text(".terragrunt-cache/\n")
+        (tmp_main_repo / ".repoverlayignore").write_text("*.log\n")
+
+        env_dir = tmp_main_repo / "infra" / "prod"
+        cache = env_dir / ".terragrunt-cache" / "abc" / "module"
+        (cache / ".git").mkdir(parents=True)
+        (cache / ".git" / "HEAD").write_text("ref: refs/heads/main")
+        (cache / "main.tf").write_text("# cached")
+        vendored = env_dir / "vendor"
+        (vendored / ".git").mkdir(parents=True)
+        (vendored / ".git" / "config").write_text("[core]")
+        (vendored / "lib.tf").write_text("# vendored")
+        (env_dir / "terragrunt.hcl").write_text("inputs = {}")
+        (env_dir / "debug.log").write_text("noise")
+
+        result = subprocess.run(
+            [sys.executable, "-m", "repoverlay", "add", str(env_dir)],
+            cwd=tmp_main_repo,
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, result.stderr
+        assert "Skipped 2 file(s)" in result.stdout
+
+        repo_dir = tmp_main_repo / ".repoverlay" / "repo"
+        assert (repo_dir / "infra" / "prod" / "terragrunt.hcl").exists()
+        assert (repo_dir / "infra" / "prod" / "vendor" / "lib.tf").exists()
+        assert not (repo_dir / "infra" / "prod" / ".terragrunt-cache").exists()
+        assert not (repo_dir / "infra" / "prod" / "vendor" / ".git").exists()
+        assert not (repo_dir / "infra" / "prod" / "debug.log").exists()
+
+    def test_add_directory_with_only_ignored_files(self, tmp_main_repo, sample_config):
+        """Adding a directory whose files are all ignored adds nothing."""
+        (tmp_main_repo / ".repoverlay.yaml").write_text(yaml.dump(sample_config))
+        subprocess.run(
+            [sys.executable, "-m", "repoverlay", "clone"],
+            cwd=tmp_main_repo,
+            capture_output=True,
+        )
+        (tmp_main_repo / ".gitignore").write_text(".terragrunt-cache/\n")
+        cache = tmp_main_repo / ".terragrunt-cache" / "x"
+        cache.mkdir(parents=True)
+        (cache / "main.tf").write_text("# cached")
+
+        result = subprocess.run(
+            [sys.executable, "-m", "repoverlay", "add", str(tmp_main_repo / ".terragrunt-cache")],
+            cwd=tmp_main_repo,
+            capture_output=True,
+            text=True,
+        )
+        assert result.returncode == 0, result.stderr
+        assert "Nothing to add" in result.stdout + result.stderr
+        assert not (tmp_main_repo / ".repoverlay" / "repo" / ".terragrunt-cache").exists()
+
     def test_add_file_already_in_repo(self, tmp_main_repo, sample_config):
         """Add command stages files that are already in the overlay repo."""
         config_path = tmp_main_repo / ".repoverlay.yaml"
@@ -1251,6 +1313,78 @@ class TestAddCommand:
             text=True,
         )
         assert "secrets/db.yaml" in status_result.stdout
+
+
+class TestRmCommand:
+    """Tests for rm command."""
+
+    def _clone(self, tmp_main_repo, sample_config):
+        (tmp_main_repo / ".repoverlay.yaml").write_text(yaml.dump(sample_config))
+        subprocess.run(
+            [sys.executable, "-m", "repoverlay", "clone"],
+            cwd=tmp_main_repo,
+            capture_output=True,
+        )
+        return tmp_main_repo / ".repoverlay" / "repo"
+
+    def _run(self, cwd, *args):
+        return subprocess.run(
+            [sys.executable, "-m", "repoverlay", *args],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+        )
+
+    def _porcelain(self, repo_dir):
+        return subprocess.run(
+            ["git", "status", "--porcelain"], cwd=repo_dir, capture_output=True, text=True
+        ).stdout
+
+    def test_rm_tracked_file_by_repo_path(self, tmp_main_repo, sample_config):
+        repo_dir = self._clone(tmp_main_repo, sample_config)
+        result = self._run(tmp_main_repo, "rm", ".env.production")
+        assert result.returncode == 0, result.stderr
+        assert not (repo_dir / ".env.production").exists()
+        assert "D  .env.production" in self._porcelain(repo_dir)
+
+    def test_rm_recursive_staged_directory_from_main_repo_path(self, tmp_main_repo, sample_config):
+        """Undo an add of a directory: rm -r --cached, path given as it appears in the main repo."""
+        repo_dir = self._clone(tmp_main_repo, sample_config)
+        cache = tmp_main_repo / "infra" / ".terragrunt-cache"
+        cache.mkdir(parents=True)
+        (cache / "main.tf").write_text("# cached")
+        assert self._run(tmp_main_repo, "add", str(cache)).returncode == 0
+        assert "infra/.terragrunt-cache/main.tf" in self._porcelain(repo_dir)
+
+        result = self._run(tmp_main_repo, "rm", "-r", "--cached", "infra/.terragrunt-cache")
+        assert result.returncode == 0, result.stderr
+        staged = subprocess.run(
+            ["git", "diff", "--cached", "--name-only"], cwd=repo_dir, capture_output=True, text=True
+        ).stdout
+        assert staged == ""
+        # --cached keeps the copy in the overlay working tree
+        assert (repo_dir / "infra" / ".terragrunt-cache" / "main.tf").exists()
+
+    def test_rm_force_removes_newly_added_directory(self, tmp_main_repo, sample_config):
+        repo_dir = self._clone(tmp_main_repo, sample_config)
+        src = tmp_main_repo / "infra" / "prod"
+        src.mkdir(parents=True)
+        (src / "a.tf").write_text("# a")
+        assert self._run(tmp_main_repo, "add", str(src)).returncode == 0
+
+        # Staged-but-uncommitted files need -f, as with git rm
+        assert self._run(tmp_main_repo, "rm", "-r", "infra/prod").returncode == 1
+        result = self._run(tmp_main_repo, "rm", "-r", "-f", "infra/prod")
+        assert result.returncode == 0, result.stderr
+        assert not (repo_dir / "infra" / "prod").exists()
+        assert self._porcelain(repo_dir) == ""
+        assert (src / "a.tf").exists()  # main repo original untouched
+
+    def test_rm_directory_without_r_fails(self, tmp_main_repo, sample_config):
+        repo_dir = self._clone(tmp_main_repo, sample_config)
+        result = self._run(tmp_main_repo, "rm", "secrets")
+        assert result.returncode == 1
+        assert (repo_dir / "secrets" / "db.yaml").exists()
 
 
 class TestResetCommand:
