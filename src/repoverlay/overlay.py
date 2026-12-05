@@ -375,12 +375,9 @@ def clone_overlay(
 
     # Load ignore patterns and filter mappings
     ignore_patterns = load_ignore_patterns(root_dir)
-    all_mappings_before_filter = mappings
+    # Files matched by .repoverlayignore are an explicit choice to keep the
+    # main repo's version, so they're never recorded as conflicts.
     mappings = filter_mappings(mappings, ignore_patterns)
-
-    # Detect conflicts: ignored files that exist in both the overlay and main repos
-    filtered_out = set(m["dst"] for m in all_mappings_before_filter) - set(m["dst"] for m in mappings)
-    ignored_conflicts = [dst for dst in filtered_out if (root_dir / dst).exists()]
 
     # Create symlinks for regular files
     symlinks_created, dirs_created, skipped = _create_symlinks(root_dir, repo_dir, mappings, output, force=force)
@@ -432,7 +429,7 @@ def clone_overlay(
             metadata["symlink_dst"] = dst
 
     # Write state
-    all_conflicts = sorted(set(skipped) | set(ignored_conflicts))
+    all_conflicts = sorted(set(skipped))
     write_state(root_dir, {
         "symlinks": symlinks_created,
         "created_directories": dirs_created,
@@ -592,12 +589,9 @@ def sync_overlay(
 
     # Load ignore patterns and filter mappings
     ignore_patterns = load_ignore_patterns(root_dir)
-    all_mappings_before_filter = mappings
+    # Files matched by .repoverlayignore are an explicit choice to keep the
+    # main repo's version, so they're never recorded as conflicts.
     mappings = filter_mappings(mappings, ignore_patterns)
-
-    # Detect conflicts: ignored files that exist in both the overlay and main repos
-    filtered_out = set(m["dst"] for m in all_mappings_before_filter) - set(m["dst"] for m in mappings)
-    ignored_conflicts = [dst for dst in filtered_out if (root_dir / dst).exists()]
 
     # Determine new symlinks (include both regular mappings and decoded file destinations)
     new_symlinks = {m["dst"] for m in mappings}
@@ -745,14 +739,14 @@ def sync_overlay(
     # conflicts, removing files that are now symlinked.
     # Old conflicts only carry over while they're still mapped and a real file
     # is still in the way; otherwise they'd be reported forever.
-    current_dsts = {m["dst"] for m in all_mappings_before_filter} | {
+    current_dsts = {m["dst"] for m in mappings} | {
         md["symlink_dst"] for md in encrypted_files.values() if md.get("symlink_dst")
     }
     old_conflicts = {
         c for c in state.get("conflicts", [])
         if c in current_dsts and (root_dir / c).exists() and not (root_dir / c).is_symlink()
     }
-    all_conflicts = sorted((old_conflicts | set(skipped) | set(ignored_conflicts)) - set(all_symlinks))
+    all_conflicts = sorted((old_conflicts | set(skipped)) - set(all_symlinks))
 
     write_state(root_dir, {
         "symlinks": all_symlinks,

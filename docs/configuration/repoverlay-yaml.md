@@ -59,6 +59,8 @@ overlay:
 
 If the overlay repo contains `terraform/terraform.tfvars` and `ansible/inventory`, symlinks will be created at those exact paths in your project.
 
+"All files" means files the overlay repo's git tracks or would track. Files it ignores (via its `.gitignore`, `.git/info/exclude`, or your global excludes) and files inside nested git repos are never linked, even if they exist in `.repoverlay/repo/`. The same applies to the extra files linked by `include_unmapped`.
+
 ### Mappings Plus Everything Else
 
 By default, explicit `mappings` act as an allowlist: only the listed files are linked. Set `include_unmapped: true` to treat them as exceptions instead — every other overlay file is linked at its original path:

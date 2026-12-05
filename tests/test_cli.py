@@ -1368,6 +1368,26 @@ class TestOverlayIgnoredFiles:
         assert not local.is_symlink()
         assert "terragrunt-cache" not in result.stdout
 
+    def test_repoverlayignore_matches_are_not_conflicts(self, tmp_main_repo, tmp_overlay_repo):
+        """A file in .repoverlayignore that also exists in the main repo isn't a conflict."""
+        config = {"version": 1, "overlay": {"repo": str(tmp_overlay_repo)}}
+        (tmp_main_repo / ".repoverlay.yaml").write_text(yaml.dump(config))
+        (tmp_main_repo / ".repoverlayignore").write_text(".env.production\n")
+        (tmp_main_repo / ".env.production").write_text("LOCAL=1")
+
+        self._run(tmp_main_repo, "clone")
+        state_path = tmp_main_repo / ".repoverlay" / "state.json"
+        assert json.loads(state_path.read_text())["conflicts"] == []
+
+        # A conflict recorded by an older version is dropped on sync
+        state = json.loads(state_path.read_text())
+        state["conflicts"] = [".env.production"]
+        state_path.write_text(json.dumps(state))
+        self._run(tmp_main_repo, "sync")
+        assert json.loads(state_path.read_text())["conflicts"] == []
+        assert "conflict" not in self._run(tmp_main_repo, "status").stdout.lower()
+        assert (tmp_main_repo / ".env.production").read_text() == "LOCAL=1"
+
     def test_sync_drops_stale_conflicts(self, tmp_main_repo, tmp_overlay_repo):
         self._setup(tmp_main_repo, tmp_overlay_repo)
         self._run(tmp_main_repo, "sync")

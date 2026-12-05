@@ -9,9 +9,11 @@ Warning: Skipping README.md - destination already exists (use --force to overwri
 ## Behavior
 
 - The conflicting file is **not** overwritten
-- The file is **not** tracked in repoverlay's state
-- `repoverlay unlink` and `repoverlay sync` will not affect it
+- The file is **not** symlinked, so `repoverlay unlink` and `repoverlay sync` will not modify it
+- The path is recorded as a conflict and listed by `repoverlay status` until it's resolved. `repoverlay sync` drops conflicts that no longer apply (the overlay file is gone or no longer mapped, or the main repo file was removed)
 - All other files in the overlay are processed normally
+
+Files the overlay repo's git ignores, and files matched by `.repoverlayignore`, are never linked and never reported as conflicts: the main repo's version is used.
 
 ## Forcing Overwrites
 
